@@ -1308,6 +1308,7 @@ async def test_setup_player_flags_shairport_on_this_host(
     prov.mass.players.get_protocol.return_value = None
     prov.mass.players.register = AsyncMock()
     prov._is_own_airplay_receiver = AsyncMock(return_value=False)  # type: ignore[method-assign]
+    prov._drop_receiver_restarted_under = AsyncMock()  # type: ignore[method-assign]
     prov._bridge_manager = MagicMock(evaluate_bridge=AsyncMock())
     prov._pair_records = {}
     prov._pair_carriers = {}
@@ -1385,6 +1386,7 @@ async def test_raop_first_setup_takes_the_airplay_record_of_the_device_itself(
     prov.mass.players.get_protocol.return_value = None
     prov.mass.players.register = AsyncMock()
     prov._is_own_airplay_receiver = AsyncMock(return_value=False)  # type: ignore[method-assign]
+    prov._drop_receiver_restarted_under = AsyncMock()  # type: ignore[method-assign]
     prov._get_related_discovery_info = AsyncMock(return_value=None)  # type: ignore[method-assign]
     prov._companion_info_by_address = {}
     prov._mrp_info_by_address = {}
@@ -1441,7 +1443,7 @@ def test_stale_password_markers_are_dropped_once() -> None:
 
     config.set_protocol_value.assert_called_once_with("ap_latched", "password_invalid", False)
     config.set_raw_provider_config_value.assert_called_once_with(
-        INSTANCE_ID, "password_markers_reviewed", True
+        INSTANCE_ID, "password_markers_reviewed_v2", True
     )
 
 
@@ -1469,6 +1471,18 @@ def test_password_markers_are_reviewed_only_on_the_first_load() -> None:
 
     config.set_protocol_value.assert_not_called()
     config.get.assert_not_called()
+
+
+def test_markers_reviewed_by_an_earlier_release_are_reviewed_again() -> None:
+    """Markers written for a pairing refusal after the first review are dropped once more."""
+    prov, config = _password_marker_provider(reviewed=False, markers={"ap_latched": True})
+    config.get_raw_provider_config_value.side_effect = lambda _instance_id, key, _default: (
+        key == "password_markers_reviewed"
+    )
+
+    prov._drop_unverified_password_markers()
+
+    config.set_protocol_value.assert_called_once_with("ap_latched", "password_invalid", False)
 
 
 def test_a_failed_review_is_retried_on_the_next_load() -> None:
@@ -1556,3 +1570,13 @@ def test_a_remote_command_of_a_speaker_controls_its_set() -> None:
     bridge_manager = cast("MagicMock", prov._bridge_manager)
     bridge_manager.get_transport_command_target.assert_called_once_with("apc43875e9e53a")
     cast("MagicMock", prov.mass).players.cmd_pause.assert_called_once_with("plc43875e9e53a")
+
+
+@pytest.mark.parametrize(("interval_ms", "seconds"), [(30_000, 30), (-15_000, -15)])
+def test_remote_skip_skips_within_what_plays(interval_ms: int, seconds: int) -> None:
+    """A skip asked of the receiver skips on its player, in whole seconds."""
+    prov, airplay_player = _remote_command_player(None)
+
+    prov.handle_remote_command(airplay_player, AirPlayRemoteCommand.SKIP, interval_ms=interval_ms)
+
+    cast("MagicMock", prov.mass).players.cmd_skip.assert_called_once_with("plc43875e9e53a", seconds)

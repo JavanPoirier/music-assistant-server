@@ -32,7 +32,6 @@ from music_assistant.providers.airplay.stream import AirPlayStream
 from tests.scenarios.harness import Scenario
 
 if TYPE_CHECKING:
-    import pathlib
     from collections.abc import AsyncGenerator, Iterator
 
     from music_assistant.models.player import Player
@@ -41,63 +40,6 @@ DEVICE_ID = "00:11:22:33:44:55"
 PROTOCOL_ID = "ap001122334455"
 ADDRESS = "192.168.1.50"
 MEMBER_MAC = "00:11:22:33:44:66"
-
-
-@pytest.fixture
-async def scenario(tmp_path: pathlib.Path) -> AsyncGenerator[Scenario]:
-    """
-    Boot a real server with fake player providers; nothing reaches the network.
-
-    :param tmp_path: Temporary directory for the server's storage.
-    """
-    scenario = Scenario(tmp_path)
-    with (
-        patch(
-            "music_assistant.controllers.discovery.controller.DiscoveryController"
-            ".async_find_mdns_service",
-            AsyncMock(return_value=None),
-        ),
-        patch(
-            "music_assistant.providers.airplay.provider.probe_audio_formats",
-            AsyncMock(return_value=0),
-        ),
-    ):
-        try:
-            await scenario.start()
-            yield scenario
-        finally:
-            await scenario.close()
-
-
-@pytest.fixture
-async def provider(scenario: Scenario) -> AirPlayProvider:
-    """
-    Return a real AirPlay provider loaded in the server, without its network services.
-
-    :param scenario: The running server.
-    """
-    fake = await scenario.add_provider("airplay")
-    provider = AirPlayProvider(scenario.mass, fake.manifest, fake.config)
-    provider._bridge_manager = MagicMock(
-        evaluate_bridge=AsyncMock(),
-        remove_bridge=AsyncMock(),
-        close=AsyncMock(),
-        get_transport_command_target=MagicMock(return_value=None),
-        get_bridge=MagicMock(return_value=None),
-        stop_streaming=MagicMock(return_value=False),
-    )
-    provider.dashboards = MagicMock(unload=AsyncMock())
-    provider._companion_info_by_address = {}
-    provider._mrp_info_by_address = {}
-    provider._speakers = {}
-    provider._set_carriers = {}
-    provider._pair_records = {}
-    provider._pair_carriers = {}
-    provider._announce_plans = {}
-    provider._dacp_server = MagicMock()
-    provider._dacp_info = None  # type: ignore[assignment]
-    scenario.mass._providers[fake.instance_id] = provider
-    return provider
 
 
 def _service(
@@ -281,6 +223,219 @@ async def test_two_receivers_on_one_host_stay_two_players(
     assert (IdentifierType.MAC_ADDRESS, "00:11:22:33:44:01") in first.identifiers
     assert (IdentifierType.MAC_ADDRESS, "00:11:22:33:44:01") in second.identifiers
     assert _player_of(first) is not _player_of(second)
+
+
+async def test_a_receiver_with_a_new_random_id_at_every_start_stays_one_player(
+    scenario: Scenario, provider: AirPlayProvider
+) -> None:
+    """
+    A receiver that makes up its device id at every start comes back to its own player.
+
+    The AirPlay app of an Android TV does so: the ids it advertises are random, some of
+    them look like a hardware MAC address, and none is the id it had before.
+    """
+    scenario.arp[ADDRESS] = "48:7E:48:47:2D:2E"
+    tv = "Android TV"
+    first = await _announce(scenario, provider, _service(tv, "E5:A2:0E:0E:40:6C"))
+    player_id = _player_of(first).player_id
+    await _announce(
+        scenario, provider, _service(tv, "E5:A2:0E:0E:40:6C"), ServiceStateChange.Removed
+    )
+
+    second = await _announce(scenario, provider, _service(tv, "DB:29:BF:A2:0D:EB"))
+    assert _player_of(second).player_id == player_id
+    await _announce(
+        scenario, provider, _service(tv, "DB:29:BF:A2:0D:EB"), ServiceStateChange.Removed
+    )
+    third = await _announce(scenario, provider, _service(tv, "10:BA:7C:1B:92:8C"))
+
+    assert _player_of(third).player_id == player_id
+    assert [config.player_id for config in await scenario.player_configs()] == [player_id]
+    config = scenario.mass.config
+    assert config.get_protocol_record("ape5a20e0e406c") is None
+    assert config.get_protocol_record("apdb29bfa20deb") is None
+    assert config.get_protocol_ids_of_player(player_id) == ["ap10ba7c1b928c"]
+
+
+async def test_a_receiver_that_restarts_under_a_new_random_id_without_a_goodbye_stays_one_player(
+    scenario: Scenario, provider: AirPlayProvider
+) -> None:
+    """
+    A receiver that restarts under a new random id before its old records expire keeps its player.
+
+    The old id sends no goodbye, so it still looks online. Its _airplay._tcp record name now
+    carries the new id from the same address: the old id holds that name no longer.
+    """
+    scenario.arp[ADDRESS] = "48:7E:48:47:2D:2E"
+    tv = "Android TV"
+    first = await _announce(scenario, provider, _service(tv, "41:CE:CA:1A:5C:58"))
+    player_id = _player_of(first).player_id
+
+    second = await _announce(scenario, provider, _service(tv, "50:FA:BC:5B:D2:CC"))
+
+    assert _player_of(second).player_id == player_id
+    assert provider.get_player("ap41ceca1a5c58") is None
+    assert [config.player_id for config in await scenario.player_configs()] == [player_id]
+    assert scenario.mass.config.get_protocol_ids_of_player(player_id) == ["ap50fabc5bd2cc"]
+
+
+async def test_a_receiver_of_the_same_name_on_another_host_leaves_the_first_one_alone(
+    scenario: Scenario, provider: AirPlayProvider
+) -> None:
+    """A record of the same name from another address takes no receiver offline."""
+    first = await _announce(scenario, provider, _service("Speaker", "11:22:33:44:55:66"))
+    player_id = _player_of(first).player_id
+    await _announce(scenario, provider, _service("Speaker", "66:55:44:33:22:11", "192.168.1.99"))
+
+    assert provider.get_player("ap112233445566") is first
+    assert _player_of(first).player_id == player_id
+
+
+async def test_a_receiver_with_a_new_random_id_and_address_at_every_start_stays_one_player(
+    scenario: Scenario, provider: AirPlayProvider
+) -> None:
+    """
+    A receiver that comes back under a new random id and address is found by its hardware MAC.
+
+    Most of its random ids look like a hardware MAC address, so only an ARP lookup of its
+    new address finds the MAC it had.
+    """
+    tv = "Android TV"
+    starts = (
+        ("77:CC:F0:48:F2:36", "192.168.1.34"),
+        ("98:A2:44:43:9A:F4", "192.168.1.35"),
+        ("10:BA:7C:1B:92:8C", "192.168.1.36"),
+    )
+    player_id = None
+    for device_id, address in starts:
+        scenario.arp[address] = "48:7E:48:47:2D:2E"
+        protocol = await _announce(scenario, provider, _service(tv, device_id, address))
+        player_id = player_id or _player_of(protocol).player_id
+        assert _player_of(protocol).player_id == player_id
+        await _announce(
+            scenario, provider, _service(tv, device_id, address), ServiceStateChange.Removed
+        )
+
+    assert player_id is not None
+    assert [config.player_id for config in await scenario.player_configs()] == [player_id]
+    assert scenario.mass.config.get_protocol_ids_of_player(player_id) == ["ap10ba7c1b928c"]
+
+
+async def test_a_receiver_with_a_new_random_id_comes_back_to_a_player_from_before_2_11(
+    scenario: Scenario, provider: AirPlayProvider
+) -> None:
+    """
+    The id a player from before the protocols kept their own identifiers stored is no veto.
+
+    Such a player keeps the identifiers of its device on the player, the AirPlay id of the
+    receiver included, which would otherwise rule out every new id the receiver makes up.
+    """
+    tv = "Android TV"
+    scenario.arp["192.168.1.34"] = "48:7E:48:47:2D:2E"
+    first = await _announce(scenario, provider, _service(tv, "77:CC:F0:48:F2:36", "192.168.1.34"))
+    player_id = _player_of(first).player_id
+    await _announce(
+        scenario,
+        provider,
+        _service(tv, "77:CC:F0:48:F2:36", "192.168.1.34"),
+        ServiceStateChange.Removed,
+    )
+    scenario.mass.config.set(
+        f"players/{player_id}/values/device_identifiers",
+        {
+            "mac_address": "77:CC:F0:48:F2:36",
+            "ip_address": "192.168.1.34",
+            "airplay_id": "ap77ccf048f236",
+        },
+    )
+
+    scenario.arp["192.168.1.35"] = "48:7E:48:47:2D:2E"
+    for device_id in ("98:A2:44:43:9A:F4", "E4:35:A5:59:2F:2F"):
+        protocol = await _announce(scenario, provider, _service(tv, device_id, "192.168.1.35"))
+        assert _player_of(protocol).player_id == player_id
+        await _announce(
+            scenario, provider, _service(tv, device_id, "192.168.1.35"), ServiceStateChange.Removed
+        )
+
+    assert [config.player_id for config in await scenario.player_configs()] == [player_id]
+
+
+async def test_a_receiver_with_a_new_random_id_comes_back_past_the_output_riding_on_it(
+    scenario: Scenario, provider: AirPlayProvider
+) -> None:
+    """
+    An output that rides on the protocol a receiver had is no veto when it comes back.
+
+    The Sendspin bridge of an AirPlay receiver stores the AirPlay id it rides on.
+    """
+    tv = "Android TV"
+    scenario.arp[ADDRESS] = "48:7E:48:47:2D:2E"
+    first = await _announce(scenario, provider, _service(tv, "77:CC:F0:48:F2:36"))
+    player_id = _player_of(first).player_id
+    scenario.mass.config.set(
+        "player_protocols/spb_77ccf048f236",
+        {
+            "protocol_id": "spb_77ccf048f236",
+            "provider": "sendspin",
+            "player_id": player_id,
+            "role": "audio",
+            "enabled": True,
+            "default_name": f"{tv} (AirPlay)",
+            "values": {
+                "identifiers": [["airplay_id", "ap77ccf048f236"]],
+                "underlying_player_id": "ap77ccf048f236",
+            },
+        },
+    )
+    # as a restart restores it: the stored output belongs to the player
+    _player_of(first).protocol_ids.add("spb_77ccf048f236")
+    await _announce(
+        scenario, provider, _service(tv, "77:CC:F0:48:F2:36"), ServiceStateChange.Removed
+    )
+
+    second = await _announce(scenario, provider, _service(tv, "41:CE:CA:1A:5C:58"))
+
+    assert _player_of(second).player_id == player_id
+
+
+async def test_a_new_receiver_of_another_name_on_the_host_of_one_that_is_away_is_new(
+    scenario: Scenario, provider: AirPlayProvider
+) -> None:
+    """Only a receiver with the name of the one that is away takes its place."""
+    scenario.arp[ADDRESS] = "00:11:22:33:44:01"
+    first = await _announce(scenario, provider, _service("Zone A", "0A:11:22:33:44:0A"))
+    player_id = _player_of(first).player_id
+    await _announce(
+        scenario, provider, _service("Zone A", "0A:11:22:33:44:0A"), ServiceStateChange.Removed
+    )
+
+    other = await _announce(scenario, provider, _service("Zone B", "0A:11:22:33:44:0B"))
+
+    assert _player_of(other).player_id != player_id
+    assert scenario.mass.config.get_protocol_record("ap0a112233440a") is not None
+
+
+async def test_a_receiver_of_the_same_name_with_another_hardware_mac_on_the_old_address_is_new(
+    scenario: Scenario, provider: AirPlayProvider
+) -> None:
+    """
+    Two receivers with one factory name are two players, also when one gets the other's address.
+
+    The network hands the address of a receiver that is away to another device; where both
+    have a hardware MAC from ARP, those tell them apart.
+    """
+    scenario.arp[ADDRESS] = "00:11:22:33:44:01"
+    first = await _announce(scenario, provider, _service("Speaker", "0A:11:22:33:44:0A"))
+    player_id = _player_of(first).player_id
+    await _announce(
+        scenario, provider, _service("Speaker", "0A:11:22:33:44:0A"), ServiceStateChange.Removed
+    )
+
+    scenario.arp[ADDRESS] = "00:11:22:33:44:02"
+    other = await _announce(scenario, provider, _service("Speaker", "0A:11:22:33:44:0B"))
+
+    assert _player_of(other).player_id != player_id
+    assert scenario.mass.config.get_protocol_record("ap0a112233440a") is not None
 
 
 async def test_a_rejected_password_is_published_to_clients(
@@ -512,6 +667,20 @@ async def test_an_apple_tv_and_its_homepod_are_one_player_named_after_the_room(
     assert state.setup_reason == "pairing_required"
     assert state.available is False
     assert [player.name for player in scenario.visible_players()] == ["Study"]
+
+
+async def test_an_apple_tv_connects_to_a_homepod_that_is_found_after_it(
+    scenario: Scenario, provider: AirPlayProvider, apple_controls: AsyncMock
+) -> None:
+    """The Apple TV, which controls the volume of its HomePod, connects once it is found."""
+    await _announce(scenario, provider, _apple_tv())
+    await scenario.idle()
+    apple_controls.reset_mock()
+
+    await _announce(scenario, provider, _homepod())
+    await scenario.idle()
+
+    apple_controls.assert_awaited_once()
 
 
 @pytest.mark.usefixtures("apple_controls")

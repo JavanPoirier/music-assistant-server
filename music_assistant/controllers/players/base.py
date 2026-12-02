@@ -37,7 +37,7 @@ from music_assistant.models.player import Player, PlayerState
 if TYPE_CHECKING:
     import asyncio
     import weakref
-    from collections.abc import Callable, Iterable, Iterator
+    from collections.abc import Callable, Collection, Iterable, Iterator
     from contextlib import AbstractAsyncContextManager, AbstractContextManager
 
     from music_assistant_models.config_entries import PlayerConfig
@@ -249,14 +249,17 @@ class _PlayerControllerBase(CoreController):
         minted can be the id of one of its protocols, which this returns also while another
         of its protocols renders.
 
+        A protocol whose streams another protocol renders, such as a group whose leader plays
+        its stream, answers with that protocol (`PlayerProtocol.resolve_output_protocol`), so
+        a stream asked for under the id of a group follows a change of its leader.
+
         :param protocol_or_player_id: ID of an attached protocol, else of a player or one
             of the legacy ids of a player.
         """
-        if protocol := self._protocols.get(protocol_or_player_id):
-            return protocol
-        if player := self.get_player(protocol_or_player_id):
-            return player.resolve_output_protocol()
-        return None
+        protocol = self._protocols.get(protocol_or_player_id)
+        if protocol is None and (player := self.get_player(protocol_or_player_id)):
+            protocol = player.resolve_output_protocol()
+        return protocol.resolve_output_protocol() if protocol else None
 
     def get_player_by_protocol(self, protocol_or_player_id: str) -> Player | None:
         """
@@ -601,7 +604,7 @@ class _PlayerControllerBase(CoreController):
         """
         Return the player that owns the given player's playback.
 
-        That is its sync leader, or the group player capturing that leader.
+        That is its sync leader, or the group player that holds that leader or the player.
         A player that is not synced or grouped owns its own playback.
 
         :param player: The player to resolve the playback owner for.
@@ -610,8 +613,10 @@ class _PlayerControllerBase(CoreController):
         if owner.synced_to and (sync_leader := self.get_player(owner.synced_to)):
             owner = sync_leader
         # a captured sync leader hands its playback on to its group, whose lock has
-        # to be taken first (see get_group_and_player_lock)
-        if owner.active_group and (group := self.get_player(owner.active_group)):
+        # to be taken first (see get_group_and_player_lock). Around a leader switch the
+        # new leader reports that group a moment later than its members do
+        group_id = owner.active_group or player.active_group
+        if group_id and (group := self.get_player(group_id)):
             owner = group
         return owner
 
@@ -705,19 +710,22 @@ class _PlayerControllerBase(CoreController):
             identity: DeviceIdentity,
             player_id: str,
             attached_only: bool = False,
+            replaced_id: str | None = None,
         ) -> bool: ...
+        def _may_return_under_new_id(self, protocol: PlayerProtocol) -> bool: ...
         def _attach_role(self, protocol: PlayerProtocol, player_id: str) -> ProtocolRole: ...
         async def _attach_in_changed_roles(self, player: Player) -> None: ...
         def _link_applies(self, protocol: PlayerProtocol | None, player_id: str | None) -> bool: ...
         def _has_other_protocol_of_domain(
             self, protocol: PlayerProtocol, player_id: str, include_away: bool = False
         ) -> bool: ...
+        def _get_derived_protocol_ids(self, player_id: str, protocol_id: str) -> set[str]: ...
         def _get_protocol_ids(self, player_id: str) -> set[str]: ...
         def _identity_of(self, protocol: PlayerProtocol) -> DeviceIdentity: ...
         def _identity_parts(
             self,
             player_id: str,
-            exclude_protocol_id: str | None = None,
+            exclude_protocol_ids: Collection[str] = (),
             attached_only: bool = False,
         ) -> list[DeviceIdentity]: ...
         def _merged_identity(self, player_id: str) -> DeviceIdentity: ...
@@ -765,6 +773,7 @@ class _PlayerControllerBase(CoreController):
         ) -> None: ...
         # output selection
         def schedule_active_output_protocol_clear(self, player: Player) -> None: ...
+        def get_playback_protocol(self, player: Player) -> PlayerProtocol | None: ...
         def _get_transport_protocol(self, player: Player) -> PlayerProtocol: ...
         def _check_external_source_takeover(self, player: Player) -> None: ...
         async def _activate_output_protocol(
@@ -783,14 +792,13 @@ class _PlayerControllerBase(CoreController):
         # playback
         async def cmd_stop(self, player_id: str) -> None: ...
         async def cmd_play(self, player_id: str) -> None: ...
-        async def _stop_player_or_its_queue(
-            self, player: Player, keep_sleep_timer: bool = False
-        ) -> None: ...
+        async def _stop_player_or_its_queue(self, player: Player, pause: bool = False) -> None: ...
         async def _handle_cmd_resume(
             self, player_id: str, source: str | None = None, media: PlayerMedia | None = None
         ) -> None: ...
         async def _handle_play_media(self, player_id: str, media: PlayerMedia) -> None: ...
         async def _handle_cmd_stop(self, player_id: str) -> None: ...
+        async def _handle_fake_pause(self, player_id: str) -> None: ...
         async def cmd_resume(
             self, player_id: str, source: str | None = None, media: PlayerMedia | None = None
         ) -> None: ...
@@ -835,6 +843,7 @@ class _PlayerControllerBase(CoreController):
             self, owner: Player, member_ids: Iterable[str] | None = None
         ) -> list[Player]: ...
         def _cancel_power_on(self, player: Player) -> None: ...
+        def _has_waiting_start(self, player: Player) -> bool: ...
         def _cancel_member_power_ons(self, *players: Player) -> None: ...
         # volume
         def _enforce_volume_limits(self, player: Player) -> bool: ...
