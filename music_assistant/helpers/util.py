@@ -24,6 +24,7 @@ import urllib.request
 import weakref
 from collections.abc import (
     AsyncGenerator,
+    AsyncIterable,
     AsyncIterator,
     Awaitable,
     Callable,
@@ -78,14 +79,10 @@ MAC_LOOKUP_TIMEOUT = 3.0
 _PENDING_MAC_LOOKUPS: dict[str, asyncio.Future[str | None]] = {}
 
 
-async def warn_if_missing_x86_64_v2(logger: logging.Logger) -> None:
-    """
-    Log a deprecation warning if the CPU lacks x86-64-v2 support.
-
-    :param logger: Logger instance to write the warning to.
-    """
+async def cpu_lacks_x86_64_v2() -> bool:
+    """Return True when this is an x86_64 CPU that is known to lack x86-64-v2 support."""
     if platform.machine() not in ("x86_64", "AMD64"):
-        return
+        return False
 
     def _check() -> bool | None:
         try:
@@ -108,32 +105,40 @@ async def warn_if_missing_x86_64_v2(logger: logging.Logger) -> None:
         has_sse3 = bool({"sse3", "pni"} & flags)
         return required.issubset(flags) and has_sse3
 
-    if await asyncio.to_thread(_check) is False:
-        logger.warning(
-            "\n\n"
-            "########################################################"
-            "########################\n"
-            "###               CPU DEPRECATION WARNING"
-            "                                    ###\n"
-            "########################################################"
-            "########################\n"
-            "\n"
-            "Your CPU does not support the x86-64-v2 instruction "
-            "set, which will be\n"
-            "required starting with Music Assistant 2.9.\n"
-            "\n"
-            "If you are running in a virtual machine (e.g. Proxmox),"
-            " change the CPU type\n"
-            "to 'host' or select a more modern CPU type preset "
-            "(e.g. x86-64-v2 or newer).\n"
-            "\n"
-            "If your physical CPU predates 2009, you will likely "
-            "need to upgrade\n"
-            "your hardware before updating Music Assistant to 2.9.\n"
-            "\n"
-            "########################################################"
-            "########################\n"
-        )
+    return await asyncio.to_thread(_check) is False
+
+
+def log_cpu_deprecation_warning(logger: logging.Logger) -> None:
+    """
+    Log a deprecation warning that the CPU lacks x86-64-v2 support.
+
+    :param logger: Logger instance to write the warning to.
+    """
+    logger.warning(
+        "\n\n"
+        "########################################################"
+        "########################\n"
+        "###               CPU DEPRECATION WARNING"
+        "                                    ###\n"
+        "########################################################"
+        "########################\n"
+        "\n"
+        "Your CPU does not support the x86-64-v2 instruction "
+        "set, which will be\n"
+        "required starting with Music Assistant 2.12.\n"
+        "\n"
+        "If you are running in a virtual machine (e.g. Proxmox),"
+        " change the CPU type\n"
+        "to 'host' or select a more modern CPU type preset "
+        "(e.g. x86-64-v2 or newer).\n"
+        "\n"
+        "If your physical CPU predates 2009, you will likely "
+        "need to upgrade\n"
+        "your hardware before updating Music Assistant to 2.12.\n"
+        "\n"
+        "########################################################"
+        "########################\n"
+    )
 
 
 def get_total_system_memory() -> float:
@@ -885,11 +890,20 @@ def infer_album_type(title: str, version: str) -> AlbumType:
 
 
 _DISC_DIR_RE = re.compile(r"^(?:disc|disk|cd|dvd|vol(?:ume)?)[\s._-]*\d+\b", re.IGNORECASE)
+# cd and dvd only count with a number, as on their own they label the release format
+_DISC_MARKER_RE = re.compile(
+    r"(?<![a-z])(?:(?:disc|disk|vol(?:ume)?)(?![a-z])|(?:cd|dvd)[\s._-]*\d)", re.IGNORECASE
+)
 
 
 def is_disc_dir(name: str) -> bool:
     """Return True when a folder name looks like a disc subfolder (e.g. ``Disc 1``, ``CD2``)."""
     return bool(_DISC_DIR_RE.match(name.strip()))
+
+
+def has_disc_marker(name: str) -> bool:
+    """Return True when a folder name mentions a disc anywhere (e.g. ``Album CD1``, ``Bonus Disc``)."""
+    return bool(_DISC_MARKER_RE.search(name))
 
 
 def strip_ads(line: str) -> str:
@@ -1437,10 +1451,18 @@ def empty_queue[T](q: asyncio.Queue[T]) -> None:
             pass
 
 
-async def install_package(package: str) -> None:
-    """Install package with pip, raise when install failed."""
+async def install_package(package: str, *, upgrade: bool = False) -> None:
+    """
+    Install package with pip, raise when install failed.
+
+    :param package: The requirement to install, e.g. "yt-dlp[default]".
+    :param upgrade: Also upgrade the package when an older version is already installed.
+    """
     LOGGER.debug("Installing python package %s", package)
-    args = ["uv", "pip", "install", "--no-cache", package]
+    args = ["uv", "pip", "install", "--no-cache"]
+    if upgrade:
+        args += ["--upgrade-package", package.split("[", 1)[0]]
+    args.append(package)
     return_code, output = await check_output(*args)
     if return_code != 0:
         msg = f"Failed to install package {package}\n{output.decode()}"
@@ -1665,16 +1687,32 @@ def get_primary_ip_address_from_zeroconf(
     :param discovery_info: The zeroconf service info to extract the address from.
     :param prefer_ipv6: If True, prefer IPv6 addresses over IPv4.
     """
+    addresses = get_ip_addresses_from_zeroconf(discovery_info, prefer_ipv6=prefer_ipv6)
+    return addresses[0] if addresses else None
+
+
+def get_ip_addresses_from_zeroconf(
+    discovery_info: AsyncServiceInfo,
+    prefer_ipv6: bool = False,
+) -> list[str]:
+    """
+    Get the usable IP addresses from zeroconf discovery info, the preferred one first.
+
+    Loopback, link-local and unspecified addresses are left out.
+
+    :param discovery_info: The zeroconf service info to extract the addresses from.
+    :param prefer_ipv6: If True, prefer IPv6 addresses over IPv4.
+    """
     if prefer_ipv6:
         order = [IPVersion.V6Only, IPVersion.V4Only]
     else:
         order = [IPVersion.V4Only, IPVersion.V6Only]
-    for version in order:
-        for addr in discovery_info.ip_addresses_by_version(version):
-            if addr.is_loopback or addr.is_link_local or addr.is_unspecified:
-                continue
-            return str(addr)
-    return None
+    return [
+        str(addr)
+        for version in order
+        for addr in discovery_info.ip_addresses_by_version(version)
+        if not (addr.is_loopback or addr.is_link_local or addr.is_unspecified)
+    ]
 
 
 def get_port_from_zeroconf(discovery_info: AsyncServiceInfo) -> int | None:
@@ -1763,6 +1801,19 @@ async def close_async_generator(agen: AsyncGenerator[Any]) -> None:
     with suppress(asyncio.CancelledError, StopAsyncIteration):
         await task
     await agen.aclose()
+
+
+async def collect_cooperatively[T](items: AsyncIterable[T]) -> list[T]:
+    """
+    Return all items of an async iterable, letting other tasks run between items.
+
+    :param items: The async iterable to read to its end, such as a provider's listing.
+    """
+    collected: list[T] = []
+    async for item in items:
+        collected.append(item)
+        await asyncio.sleep(0)  # yield to eventloop
+    return collected
 
 
 async def detect_charset(data: bytes, fallback: str = "utf-8", preferred: str | None = None) -> str:
@@ -2036,7 +2087,9 @@ def normalize_ip_address(ip_address: str | None) -> str | None:
     return ip_address
 
 
-async def resolve_real_mac_address(reported_mac: str | None, ip_address: str | None) -> str | None:
+async def resolve_real_mac_address(
+    reported_mac: str | None, ip_address: str | None, force: bool = False
+) -> str | None:
     """
     Resolve the real MAC address for a device.
 
@@ -2046,13 +2099,14 @@ async def resolve_real_mac_address(reported_mac: str | None, ip_address: str | N
 
     :param reported_mac: The MAC address reported by the protocol.
     :param ip_address: The IP address of the device (for ARP lookup).
+    :param force: Look up the MAC also when the reported MAC looks like a hardware MAC.
     :return: The real MAC address if found, or None if it couldn't be resolved.
     """
     if not ip_address:
         return None
 
     # If no MAC reported or it's a locally administered one, try ARP lookup
-    if not reported_mac or is_locally_administered_mac(reported_mac):
+    if force or not reported_mac or is_locally_administered_mac(reported_mac):
         real_mac = await get_mac_address(ip_address)
         if real_mac and is_valid_mac_address(real_mac):
             return real_mac.upper()
@@ -2063,7 +2117,8 @@ async def resolve_real_mac_address(reported_mac: str | None, ip_address: str | N
 async def enrich_device_mac_address(
     device_info: DeviceInfo,
     logger: logging.Logger | None = None,
-) -> None:
+    force_arp: bool = False,
+) -> str | None:
     """
     Enrich a player's device_info with a real MAC address via ARP.
 
@@ -2076,6 +2131,8 @@ async def enrich_device_mac_address(
 
     :param device_info: The player's DeviceInfo to enrich in-place.
     :param logger: Optional logger for debug messages.
+    :param force_arp: Look up the MAC also when the reported MAC looks like a hardware MAC.
+    :return: The MAC address the ARP lookup found, also when it is the reported one.
     """
     identifiers = device_info.identifiers
     reported_mac = identifiers.get(IdentifierType.MAC_ADDRESS)
@@ -2104,14 +2161,14 @@ async def enrich_device_mac_address(
 
     # Skip ARP enrichment if no IP available (can't do ARP lookup)
     if not ip_address:
-        return
+        return None
 
     # Always attempt ARP lookup when we have an IP address.
     # Some devices (e.g., Yamaha MusicCast) report different valid globally-unique
     # MACs per protocol (DLNA vs AirPlay differ by 1 in the last octet).
     # ARP resolves the true hardware MAC which reliably unifies all protocols.
     # The result is cached in player config so subsequent restarts are fast.
-    real_mac = await resolve_real_mac_address(reported_mac, ip_address)
+    real_mac = await resolve_real_mac_address(reported_mac, ip_address, force=force_arp)
     if real_mac and real_mac.upper() != (reported_mac or "").upper():
         device_info.add_identifier(IdentifierType.MAC_ADDRESS, real_mac)
         if logger:
@@ -2124,6 +2181,7 @@ async def enrich_device_mac_address(
         # ARP failed and no reported MAC - nothing we can do
         if logger:
             logger.debug("ARP lookup failed for %s and no reported MAC", ip_address)
+    return real_mac
 
 
 class TaskManager:

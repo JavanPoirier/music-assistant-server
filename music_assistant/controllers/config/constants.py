@@ -11,6 +11,7 @@ from music_assistant.constants import (
     CONF_ANNOUNCE_VOLUME_MAX,
     CONF_ANNOUNCE_VOLUME_MIN,
     CONF_ANNOUNCE_VOLUME_STRATEGY,
+    CONF_ARP_MAC,
     CONF_AUTO_PLAY,
     CONF_CACHED_ARP_MAC,
     CONF_CREATED_AT,
@@ -106,6 +107,7 @@ PLAYER_VALUE_KEYS: Final = frozenset(
 # protocol, which do not make it one the user customised
 AUTOMATIC_VALUE_KEYS: Final = frozenset(
     {
+        CONF_ARP_MAC,
         CONF_CACHED_ARP_MAC,
         CONF_REPORTED_MAC,
         CONF_PROTOCOL_IDENTIFIERS,
@@ -122,6 +124,8 @@ AUTOMATIC_VALUE_KEYS: Final = frozenset(
         "sendspin_opt_out_pending",
         "sendspin_unsupported",
         "stored_volume",
+        "stored_power",
+        "stored_muted",
         CONF_PROTOCOL_EXPERIMENTAL_NOTE,
         CONF_PROTOCOL_OFF_BY_DEFAULT,
         CONF_UNDERLYING_PLAYER_ID,

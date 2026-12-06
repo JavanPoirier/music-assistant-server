@@ -104,9 +104,13 @@ class PlayerLifecycleMixin(_PlayerControllerBase):
         if self._teardown_in_progress(protocol):
             return
         protocol_id = protocol.protocol_id
+        token = self._registration_tokens.setdefault(protocol_id, object())
         # the lock ensures a replacement is never swapped in while an attach of the
         # same protocol is still setting it up
         async with self._register_lock:
+            if self._registration_tokens.get(protocol_id) is not token:
+                # an unregister of the protocol called it off while it waited for the lock
+                return
             # a teardown may have started while this waited for the lock
             if self._teardown_in_progress(protocol):
                 return
@@ -136,6 +140,8 @@ class PlayerLifecycleMixin(_PlayerControllerBase):
         """
         # an attach that is still setting this protocol up stops at its next step
         self._attaching.pop(protocol_id, None)
+        # and a registration of it that waits for the register lock does not start one
+        self._registration_tokens.pop(protocol_id, None)
         if (protocol := self._protocols.get(protocol_id)) is None:
             return
         if (
@@ -1115,8 +1121,15 @@ class PlayerLifecycleMixin(_PlayerControllerBase):
 
         # Enrich device MAC address via ARP if needed
         # (handles invalid MACs, locally-administered MACs, and missing MACs)
-        await enrich_device_mac_address(protocol.device_info, self.logger)
-
+        # A device whose name identifies it can come back under a new random id that looks
+        # like a hardware MAC: its MAC is looked up, which tells two such devices apart.
+        protocol.set_arp_mac(
+            await enrich_device_mac_address(
+                protocol.device_info,
+                self.logger,
+                force_arp=protocol.name_identifies_device,
+            )
+        )
         # Keep the original reported MAC if it differs from the resolved MAC.
         # This enables multi-MAC matching for devices with multiple interfaces
         # (e.g., WiFi + Ethernet) where ARP resolves one interface but the
